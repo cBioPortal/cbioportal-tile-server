@@ -23,11 +23,12 @@ from tests.test_auth import (
 
 
 class TestReadinessIdentity:
-    def test_release_identity_is_reported_when_complete(self, monkeypatch):
+    @pytest.mark.parametrize("contract", ["wsi-serving-v6", "wsi-serving-v7"])
+    def test_release_identity_is_reported_when_complete(self, monkeypatch, contract):
         monkeypatch.setattr(main_module.settings, "release_id", "candidate-1")
         monkeypatch.setattr(main_module.settings, "image_git_sha", "a" * 40)
         monkeypatch.setattr(
-            main_module.settings, "serving_contract_version", "wsi-serving-v6"
+            main_module.settings, "serving_contract_version", contract
         )
         monkeypatch.setattr(main_module.settings, "wsi_source_seal_key", SEAL_KEY_B64)
         monkeypatch.setattr(
@@ -44,6 +45,25 @@ class TestReadinessIdentity:
         assert status == 200
         assert payload["release_id"] == "candidate-1"
         assert payload["image_git_sha"] == "a" * 40
+
+    @pytest.mark.parametrize("contract", ["wsi-serving-v5", "wsi-serving-v8", ""])
+    def test_unsupported_serving_contract_fails_readiness(self, monkeypatch, contract):
+        monkeypatch.setattr(main_module.settings, "release_id", "candidate-1")
+        monkeypatch.setattr(main_module.settings, "image_git_sha", "a" * 40)
+        monkeypatch.setattr(main_module.settings, "serving_contract_version", contract)
+        monkeypatch.setattr(
+            main_module.settings, "wsi_allowed_source_prefixes", ("s3://pathology/",)
+        )
+        monkeypatch.setattr(
+            main_module.settings,
+            "wsi_allowed_thumbnail_prefixes",
+            ("s3://mskmind-bkt/wsi-thumbnails/",),
+        )
+        monkeypatch.setattr(main_module, "_source_seal_key", SEAL_KEY)
+        status, payload = main_module._readiness_status()
+
+        assert status == 503
+        assert payload["status"] == "unavailable"
 
     def test_partial_release_identity_fails_readiness(self, monkeypatch):
         monkeypatch.setattr(main_module.settings, "release_id", "candidate-1")

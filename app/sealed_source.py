@@ -26,6 +26,9 @@ RESOURCE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_]{1,128}$")
 # SEALED_SOURCE is base64url without padding of nonce(12) || AES-256-GCM
 # ciphertext (at least one byte) || tag(16).
 SEALED_SOURCE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+# Serving contracts this server reads. v7 changes only the slide key shape
+# (WSI- keys, both accepted by SLIDE_KEY_PATTERN); the sealed source is unchanged.
+SUPPORTED_SERVING_CONTRACT_VERSIONS = ("wsi-serving-v6", "wsi-serving-v7")
 SEALED_SOURCE_MAX_CHARS = 4096
 SEALED_SOURCE_NONCE_BYTES = 12
 SEALED_SOURCE_TAG_BYTES = 16
