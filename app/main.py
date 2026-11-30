@@ -50,6 +50,7 @@ from .sealed_source import (
     SERVING_KEY_PATTERN,
     SEALED_SOURCE_MAX_CHARS,
     SEALED_SOURCE_PATTERN,
+    SUPPORTED_SERVING_CONTRACT_VERSIONS,
 )
 from .metrics import (
     CACHE_MISS_LEADERS,
@@ -779,7 +780,7 @@ def _readiness_status() -> tuple[int, dict]:
                 raise InvalidSealedSource("WSI release ID is not configured")
             if not re.fullmatch(r"[0-9a-fA-F]{40}", settings.image_git_sha):
                 raise InvalidSealedSource("WSI image git SHA is not a full commit")
-            if settings.serving_contract_version != "wsi-serving-v6":
+            if settings.serving_contract_version not in SUPPORTED_SERVING_CONTRACT_VERSIONS:
                 raise InvalidSealedSource("unsupported WSI serving contract version")
         return 200, payload
     except InvalidSealedSource:

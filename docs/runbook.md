@@ -25,7 +25,7 @@ it verbatim and cannot decrypt it. The tile server opens it, applies
 reads only those URLs. An `enc` that does not open under the request's `key`
 returns `404` (`slide not found`); a sealed source outside the URI policy
 returns `404` (`source slide not found`) and is logged without its URL.
-The serving contract version is `wsi-serving-v6`.
+The server reads serving contracts `wsi-serving-v6` and `wsi-serving-v7`; `WSI_SERVING_CONTRACT_VERSION` names the deployed one.
 
 ## Production topology
 
