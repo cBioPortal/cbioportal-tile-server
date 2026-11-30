@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 from app import agent, annotations, companion, research
 
 SLIDE_A = "a" * 12
+WSI_SLIDE = "WSI-aaaa-bbbb-cccc-dddd"
 XHR = {"X-Requested-With": "XMLHttpRequest"}
 
 
@@ -18,11 +19,11 @@ def headers(user: str | None = "alice@example.org", study: str = "study-a") -> d
     return result
 
 
-def context(study: str = "study-a") -> dict:
+def context(study: str = "study-a", slide_id: str = SLIDE_A) -> dict:
     return {
         "study_id": study,
         "patient_id": "patient-a",
-        "slide_id": SLIDE_A,
+        "slide_id": slide_id,
         "viewport": {
             "slide_width": 1000,
             "slide_height": 800,
@@ -47,6 +48,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(companion.settings, "companion_max_body_bytes", 4 * 1024 * 1024)
     monkeypatch.setattr(companion.settings, "agent_enabled", False)
     monkeypatch.setattr(companion.settings, "research_enabled", False)
+    monkeypatch.setattr(companion.settings, "annotation_trusted_writers", [])
     agent._rate_windows.clear()
     yield companion.settings, db_path
     annotations._db_path = ""
@@ -59,13 +61,13 @@ def client(env):
         yield test_client
 
 
-async def _proposal(db_path: str, user_sub: str = "alice@example.org") -> str:
+async def _proposal(db_path: str, user_sub: str = "alice@example.org", slide_id: str = SLIDE_A) -> str:
     await agent.init_db(db_path=db_path, db_url="")
     await annotations.init_db(db_path=db_path, db_url="")
     run_context = agent.AgentRunContext(
         user_sub=user_sub,
         session_id="session-a",
-        context=agent.AgentContext(**context()),
+        context=agent.AgentContext(**context(slide_id=slide_id)),
     )
     result = await agent._bedrock_tool(
         "wsi_propose_annotations",
@@ -190,6 +192,39 @@ class TestEnabledAssistant:
             "/annotations", params={"studyId": "study-a", "slide_id": SLIDE_A}, headers=headers()
         )
         assert [row["created_by"] for row in rows.json()] == ["alice@example.org"]
+        # The assistant writes in-process, so an untrusted user's commit still
+        # stores the machine source the review route relies on.
+        assert annotations.settings.annotation_trusted_writers == []
+        assert [row["body"]["provenance"]["source"] for row in rows.json()] == ["agent"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("slide_key", [SLIDE_A, WSI_SLIDE])
+    async def test_both_slide_key_forms_are_accepted(self, client, env, monkeypatch, slide_key):
+        async def fake_stream(request, user_sub):
+            yield agent._sse("done", {"slide": request.context.slide_id})
+
+        monkeypatch.setattr(agent, "_stream_agent", fake_stream)
+        chat = client.post(
+            "/agent/chat?studyId=study-a",
+            json={"session_id": "s", "message": "hi", "context": context(slide_id=slide_key)},
+            headers=headers(),
+        )
+        assert chat.status_code == 200, chat.text
+        assert slide_key in chat.text
+
+        _, db_path = env
+        proposal_id = await _proposal(db_path, slide_id=slide_key)
+        committed = client.post(
+            f"/agent/actions/{proposal_id}/commit-annotations?studyId=study-a",
+            json={**COMMIT, "slide_id": slide_key},
+            headers=headers(),
+        )
+        assert committed.status_code == 200, committed.text
+        assert [row["slide_id"] for row in committed.json()["annotations"]] == [slide_key]
+        rows = client.get(
+            "/annotations", params={"studyId": "study-a", "slide_id": slide_key}, headers=headers()
+        )
+        assert len(rows.json()) == 1
 
     @pytest.mark.asyncio
     async def test_a_proposal_is_bound_to_its_user_and_study(self, client, env):
