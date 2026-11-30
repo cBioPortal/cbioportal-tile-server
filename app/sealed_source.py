@@ -11,7 +11,12 @@ from __future__ import annotations
 import base64
 import re
 
-SLIDE_KEY_PATTERN = re.compile(r"^[0-9a-f]{12}$")
+# A slide key is WSI- and the first 16 lower-case hex characters of the
+# provider's keyed digest, grouped by four (WSI-aaaa-bbbb-cccc-dddd). Keys
+# published before 2026-11 are the first 12 of those characters (aaaabbbbcccc),
+# so an old key is the new key's first three groups without dashes. Both forms
+# are accepted until every deployment serves the new one.
+SLIDE_KEY_PATTERN = re.compile(r"^(?:WSI(?:-[0-9a-f]{4}){4}|[0-9a-f]{12})$")
 # The key a request names: the serving key of a cBioPortal resource row. A
 # whole-slide image's key is its slide key (SLIDE_KEY_PATTERN); other resources
 # may use any key of this shape. It is the AAD of the row's sealed source.

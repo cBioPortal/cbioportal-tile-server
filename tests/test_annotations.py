@@ -221,7 +221,23 @@ async def test_annotation_update_uses_atomic_optimistic_locking():
     assert conflicts[0].status_code == 409
 
 
-@pytest.mark.parametrize("slide_id", ["470775", "slide-1", "S12-34567", "0123456789ABCDEF0123456789ABCDEF"])
+@pytest.mark.parametrize("slide_id", [SLIDE_KEY, "WSI-0123-4567-89ab-cdef"])
+def test_annotations_accept_both_slide_key_forms(slide_id):
+    assert annotation_input(slide_id=slide_id).slide_id == slide_id
+
+
+@pytest.mark.parametrize(
+    "slide_id",
+    [
+        "470775",
+        "slide-1",
+        "S12-34567",
+        "0123456789ABCDEF0123456789ABCDEF",
+        "WSI-0123-4567-89ab",
+        "WSI-0123-4567-89ab-cdeg",
+        "WSI-0123-4567-89AB-CDEF",
+    ],
+)
 def test_annotations_accept_only_opaque_slide_keys(slide_id):
     with pytest.raises(ValidationError):
         annotation_input(slide_id=slide_id)
