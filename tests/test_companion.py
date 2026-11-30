@@ -9,6 +9,7 @@ from app import annotations, companion, request_identity
 from app.request_identity import require_same_study, trusted_identity
 
 SLIDE_KEY = "0123456789ab"
+WSI_SLIDE_KEY = "WSI-0123-4567-89ab-cdef"
 XHR = {"X-Requested-With": "XMLHttpRequest"}
 
 
@@ -164,6 +165,41 @@ class TestAnnotationRoutes:
             "/annotations", params={"studyId": "study-a", "slide_id": SLIDE_KEY}, headers=headers()
         )
         assert listed.json() == []
+
+    @pytest.mark.parametrize("slide_key", [SLIDE_KEY, WSI_SLIDE_KEY])
+    def test_both_slide_key_forms_are_accepted_over_http(self, client, slide_key):
+        body = {**annotation_body(), "slide_id": slide_key}
+        created = client.post("/wsi/annotations?studyId=study-a", json=body, headers=headers())
+        assert created.status_code == 201, created.text
+        row = created.json()
+        assert row["slide_id"] == slide_key
+        listed = client.get(
+            "/wsi/annotations", params={"studyId": "study-a", "slide_id": slide_key}, headers=headers()
+        )
+        assert [item["id"] for item in listed.json()] == [row["id"]]
+
+        thread = f"/wsi/annotations/{row['id']}/comments"
+        comment = client.post(f"{thread}?studyId=study-a", json={"body": "Check margin"}, headers=headers())
+        assert comment.status_code == 201, comment.text
+        comments = client.get(thread, params={"studyId": "study-a"}, headers=headers()).json()
+        assert [c["body"] for c in comments["comments"]] == ["Check margin"]
+
+        note = {"slide_id": slide_key, "study_id": "study-a", "text": "Margin", "tags": ["QC"], "visible_to": []}
+        created_note = client.post("/wsi/slide-notes?studyId=study-a", json=note, headers=headers())
+        assert created_note.status_code == 201, created_note.text
+        assert created_note.json()["slide_id"] == slide_key
+        notes = client.get(
+            "/wsi/slide-notes", params={"studyId": "study-a", "slide_id": slide_key}, headers=headers()
+        ).json()
+        assert [item["id"] for item in notes["notes"]] == [created_note.json()["id"]]
+
+    @pytest.mark.parametrize("slide_key", ["WSI-0123-4567-89ab", "WSI-0123-4567-89AB-CDEF", "wsi-0123-4567-89ab-cdef"])
+    def test_malformed_wsi_keys_are_refused_over_http(self, client, slide_key):
+        body = {**annotation_body(), "slide_id": slide_key}
+        assert client.post("/annotations?studyId=study-a", json=body, headers=headers()).status_code == 422
+        params = {"studyId": "study-a", "slide_id": slide_key}
+        assert client.get("/annotations", params=params, headers=headers()).status_code == 422
+        assert client.get("/slide-notes", params=params, headers=headers()).status_code == 422
 
     def test_wsi_prefix_is_accepted(self, client):
         response = client.get(
