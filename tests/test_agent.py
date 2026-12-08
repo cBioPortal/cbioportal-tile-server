@@ -754,3 +754,36 @@ async def test_annotation_commit_rolls_back_all_rows_on_failure(agent_db, monkey
     assert await annotation_store._list_sqlite(SLIDE_A, "study-a", "user-a") == []
     proposal = await agent._get_action(result["proposal_id"], "user-a")
     assert proposal is not None and proposal.status == "pending"
+
+
+def _compare_context(left=None) -> agent.CompareContext:
+    def side(slide_id, stain):
+        return agent.CompareSlide(
+            slide_id=slide_id, stain_name=stain, serving_key="serving-" + slide_id,
+            sealed_source="sealed-secret-" + slide_id, width=1000, height=800,
+            mpp=0.5, max_zoom=8, tile_size=256,
+        )
+    return agent.CompareContext(
+        left=side(left or SLIDE_A, "ER"), right=side(SLIDE_B, "PR"),
+        transform=[1, 0, 10, 0, 1, 20], alignment="block", alignment_quality=0.93,
+        view_left=[0, 0, 500, 400],
+    )
+
+
+def test_agent_input_keeps_side_by_side_but_not_its_tile_access():
+    context = make_context().model_copy(update={"compare": _compare_context()})
+    request = agent.ChatRequest(session_id="session-a", message="Compare ER and PR", context=context)
+
+    text = agent._agent_input(request)[0]["content"][0]["text"]
+    prompt = json.loads(text)
+
+    compare = prompt["current_context"]["compare"]
+    assert compare["right"]["stain_name"] == "PR" and compare["alignment"] == "block"
+    assert "serving_key" not in compare["left"] and "sealed_source" not in compare["right"]
+    assert "sealed-secret" not in text and "serving-" not in text
+
+
+def test_side_by_side_left_slide_must_be_the_current_slide():
+    context = make_context().model_copy(update={"compare": _compare_context(left=SLIDE_B)})
+    with pytest.raises(HTTPException):
+        agent._validate_context(context)

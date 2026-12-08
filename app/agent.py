@@ -71,6 +71,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import annotations as annotation_store
+from .aligned_compare import SlideSource, compare_aligned
 from .request_identity import require_same_study, require_user
 from .annotation_db import connection, migrate_agent, open_pool
 from .config import settings
@@ -150,6 +151,49 @@ class EmbeddingContext(BaseModel):
     slide_ids: list[SlideKey] = Field(default_factory=list, max_length=200)
 
 
+class CompareSlide(BaseModel):
+    """One side of side by side: the slide and what reading its tiles needs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    slide_id: SlideKey
+    stain_name: str | None = Field(default=None, max_length=100)
+    # Tile access only; never sent to the model or stored with an action.
+    serving_key: str = Field(min_length=1, max_length=256)
+    sealed_source: str = Field(min_length=1, max_length=4096)
+    width: int = Field(ge=1, le=2_000_000)
+    height: int = Field(ge=1, le=2_000_000)
+    mpp: float = Field(gt=0, le=100)
+    max_zoom: int = Field(ge=0, le=40)
+    tile_size: int = Field(ge=64, le=4096)
+
+
+class CompareContext(BaseModel):
+    """Side by side: the two slides and the alignment the views follow."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    left: CompareSlide
+    right: CompareSlide
+    # Left level-0 pixels -> right level-0 pixels: [a, b, tx, c, d, ty].
+    transform: list[float] = Field(min_length=6, max_length=6)
+    alignment: Literal["block", "tissue", "points", "anchor", "relative"]
+    # Tissue overlap (Dice) of a precomputed fit, or None.
+    alignment_quality: float | None = Field(default=None, ge=0, le=1)
+    # The left view's box in left level-0 pixels: x0, y0, x1, y1.
+    view_left: list[float] | None = Field(default=None, min_length=4, max_length=4)
+
+
+# Fields of the context that only the server uses (tile access).
+_PRIVATE_CONTEXT_FIELDS = {
+    "viewport": {"image_data_url"},
+    "compare": {
+        "left": {"serving_key", "sealed_source"},
+        "right": {"serving_key", "sealed_source"},
+    },
+}
+
+
 class AgentContext(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -167,6 +211,8 @@ class AgentContext(BaseModel):
     )
     embedding_context: EmbeddingContext | None = None
     viewport: ViewportContext
+    # Side by side, when it is open.
+    compare: CompareContext | None = None
 
 
 class ChatRequest(BaseModel):
@@ -1067,6 +1113,10 @@ def _provider_configured(*, load_credentials: bool = True) -> bool:
 
 
 def _validate_context(context: AgentContext) -> None:
+    if context.compare is not None and context.compare.left.slide_id != context.slide_id:
+        raise HTTPException(
+            status_code=422, detail="Side by side's left slide must be the current slide"
+        )
     if (
         not context.viewport.source_fingerprint
         or not context.viewport.capture_id
@@ -1667,6 +1717,33 @@ async def _run_tool(run_context: AgentRunContext, name: str, call: Any) -> str:
 
 
 @function_tool
+async def wsi_compare_aligned_slides(
+    context: RunContextWrapper[AgentRunContext],
+    region: Literal["view", "slide"] = "view",
+    top_k: int = 5,
+) -> str:
+    """Compare DAB (IHC) staining on the two side-by-side slides through their alignment.
+
+    Reports each slide's DAB-positive percent of tissue pixels and an
+    H-score-like intensity (0-300), patch-level concordance (both positive,
+    only one positive, both negative, Spearman correlation) and the most
+    discordant patches, stored as a retrieval run on the left (current)
+    slide for wsi_propose_retrieval_annotations. Pixel-level estimates by
+    colour deconvolution, not nucleus counts. H&E is not scored for DAB.
+
+    Args:
+        region: "view" for the left slide's current view, "slide" for its whole tissue.
+        top_k: Number of discordant patches to return (1-10).
+    """
+    run_context = _tool_context(context)
+    return await _run_tool(
+        run_context,
+        "wsi_compare_aligned_slides",
+        _compare_aligned_slides(run_context, region, top_k),
+    )
+
+
+@function_tool
 async def wsi_find_regions(
     context: RunContextWrapper[AgentRunContext],
     query: str,
@@ -1770,6 +1847,17 @@ regions.  Similarity is a research ranking, not a diagnostic confidence score;
 when the result carries warnings (for example weak matches or a fallback),
 tell the user.  To annotate results, call wsi_propose_retrieval_annotations
 with the retrieval_run_id and the ranks the user wants.
+
+When current_context.compare is present, two slides are shown side by side
+and aligned (left is the current slide).  To compare their staining (for
+example ER against PR, or where one marker is positive and the other is
+not), call wsi_compare_aligned_slides; use region "view" for what is on
+screen and "slide" for the whole tissue.  Report the numbers as pixel-level
+DAB estimates, not cell counts or clinical scores, and say which stain is on
+which side.  Mention the alignment kind and any warning; treat a single
+extreme patch (possible pen mark or debris) with caution.  The discordant
+patches can be proposed as annotations with wsi_propose_retrieval_annotations
+and the returned retrieval_run_id.
 """
 
 
@@ -1790,6 +1878,7 @@ def _build_agent() -> Agent:
             propose_viewer_action,
             wsi_find_regions,
             wsi_propose_retrieval_annotations,
+            wsi_compare_aligned_slides,
         ],
     )
 
@@ -1798,7 +1887,7 @@ def _agent_input(
     request: ChatRequest,
     retrieval_runs: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    context = request.context.model_dump(exclude={"viewport": {"image_data_url"}})
+    context = request.context.model_dump(exclude=_PRIVATE_CONTEXT_FIELDS)
     if retrieval_runs:
         context["retrieval_runs"] = _retrieval_prompt_context(retrieval_runs)
     history = [message.model_dump() for message in request.history]
@@ -1940,6 +2029,16 @@ def _bedrock_tools() -> list[dict[str, Any]]:
                     "confidence": {"type": "number", "minimum": 0, "maximum": 1},
                     "rationale": {"type": "string"},
                 }, "required": ["retrieval_run_id", "ranks", "label", "layer_name", "color", "confidence", "rationale"]}},
+            }
+        },
+        {
+            "toolSpec": {
+                "name": "wsi_compare_aligned_slides",
+                "description": "Compare DAB (IHC) staining on the two side-by-side slides through their alignment: each slide's DAB-positive percent and H-score-like intensity, patch concordance, and the most discordant patches (stored as a retrieval run on the left slide). Pixel-level, not nucleus counts; H&E is not scored.",
+                "inputSchema": {"json": {"type": "object", "properties": {
+                    "region": {"type": "string", "enum": ["view", "slide"]},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 10},
+                }}},
             }
         },
         {
@@ -2088,6 +2187,82 @@ async def _find_regions(
     }
 
 
+async def _compare_aligned_slides(
+    run_context: AgentRunContext, region: Any = "view", top_k: Any = 5
+) -> dict[str, Any]:
+    """DAB positivity on both side-by-side slides and their concordance.
+
+    The most discordant patches are stored as a retrieval run on the left
+    (current) slide, so they can be proposed as annotations by rank.
+    """
+    compare = run_context.context.compare
+    if compare is None:
+        raise ValueError("Side by side is not open; open a second slide to compare")
+
+    def source(side: CompareSlide) -> SlideSource:
+        return SlideSource(
+            side.slide_id, side.serving_key, side.sealed_source, side.width,
+            side.height, side.mpp, side.max_zoom, side.tile_size, side.stain_name,
+        )
+
+    whole = region == "slide" or compare.view_left is None
+    try:
+        limit = min(10, max(1, int(top_k)))
+    except (TypeError, ValueError):
+        limit = 5
+    result = await compare_aligned(
+        base_url=settings.agent_compare_tile_url,
+        study_id=run_context.context.study_id,
+        left=source(compare.left),
+        right=source(compare.right),
+        transform=compare.transform,
+        region=None if whole else tuple(compare.view_left),  # type: ignore[arg-type]
+        top_k=limit,
+    )
+    result["alignment"] = {"kind": compare.alignment, "quality": compare.alignment_quality}
+    if compare.alignment in {"anchor", "relative"}:
+        result["warning"] = (
+            "The slides are not aligned by tissue (anchor or relative position); "
+            "matched patches may not show the same tissue"
+        )
+    elif compare.alignment_quality is not None and compare.alignment_quality < 0.6:
+        result["warning"] = "The alignment's tissue overlap is low; treat patch matches with caution"
+    patches = result.pop("discordant_patches", [])
+    if patches:
+        retrieval_run_id = str(uuid.uuid4())
+        regions = []
+        for patch in patches:
+            candidate_id = hashlib.sha1(
+                f"{retrieval_run_id}:{patch['rank']}".encode()
+            ).hexdigest()[:16]
+            regions.append({
+                **patch,
+                "candidate_id": candidate_id,
+                "retrieval_run_id": retrieval_run_id,
+                "model": "aligned-dab-compare",
+            })
+        for region_row in regions:
+            run_context.retrieval_candidates[region_row["candidate_id"]] = region_row
+        await _store_retrieval_candidates(run_context, regions)
+        query = f"discordant DAB: {compare.left.stain_name} vs {compare.right.stain_name}"
+        run_context.retrieval_runs[retrieval_run_id] = {
+            "run_id": retrieval_run_id,
+            "source_fingerprint": run_context.context.viewport.source_fingerprint,
+            "viewer_generation": run_context.context.viewport.viewer_generation,
+            "model": "aligned-dab-compare",
+            "query": query,
+            "regions": regions,
+        }
+        await _store_retrieval_run(run_context, retrieval_run_id, "aligned-dab-compare", query, regions)
+        result["discordant_regions"] = [
+            {key: value for key, value in r.items() if key not in {"retrieval_run_id"}}
+            for r in regions
+        ]
+        result["retrieval_run_id"] = retrieval_run_id
+        result["normalized_coordinate_space"] = "0..1000 of the left (current) slide"
+    return result
+
+
 async def _propose_retrieval_annotations(
     run_context: AgentRunContext, arguments: dict[str, Any]
 ) -> dict[str, Any]:
@@ -2178,6 +2353,10 @@ async def _bedrock_tool(
         )
     if name == "wsi_propose_retrieval_annotations":
         return await _propose_retrieval_annotations(run_context, arguments)
+    if name == "wsi_compare_aligned_slides":
+        return await _compare_aligned_slides(
+            run_context, arguments.get("region", "view"), arguments.get("top_k", 5)
+        )
     if name == "wsi_find_similar_slides":
         manifest = await _load_manifest()
         row = next(
@@ -2235,7 +2414,7 @@ def _bedrock_user_content(
     request: ChatRequest,
     retrieval_runs: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    context = request.context.model_dump(exclude={"viewport": {"image_data_url"}})
+    context = request.context.model_dump(exclude=_PRIVATE_CONTEXT_FIELDS)
     if retrieval_runs:
         context["retrieval_runs"] = _retrieval_prompt_context(retrieval_runs)
     prompt = json.dumps(

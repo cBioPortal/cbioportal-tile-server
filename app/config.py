@@ -242,6 +242,11 @@ class Settings:
     research_embedding_urls: str = field(
         default_factory=lambda: _env_str("WSI_RESEARCH_EMBEDDING_URLS")
     )
+    # Where the assistant reads tiles to compare two aligned slides (the tile
+    # service on the companion's network).
+    agent_compare_tile_url: str = field(
+        default_factory=lambda: _env_str("WSI_AGENT_COMPARE_TILE_URL", "http://tile:8080")
+    )
     # The tile-level model used for text-to-region search (the viewer's
     # region-search default and the assistant's wsi_find_regions tool).
     research_region_model: str = field(
