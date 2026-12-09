@@ -787,3 +787,41 @@ def test_side_by_side_left_slide_must_be_the_current_slide():
     context = make_context().model_copy(update={"compare": _compare_context(left=SLIDE_B)})
     with pytest.raises(HTTPException):
         agent._validate_context(context)
+
+
+def test_agent_input_leaves_out_the_per_piece_fits():
+    compare = _compare_context().model_copy(update={"pieces": [
+        agent.ComparePiece(box=[0, 0, 500, 800], transform=[1, 0, 5, 0, 1, 0], quality=0.9),
+    ]})
+    context = make_context().model_copy(update={"compare": compare})
+    request = agent.ChatRequest(session_id="session-a", message="Compare ER and PR", context=context)
+
+    prompt = json.loads(agent._agent_input(request)[0]["content"][0]["text"])
+
+    assert "pieces" not in prompt["current_context"]["compare"]
+
+
+@pytest.mark.asyncio
+async def test_compare_tool_follows_the_pieces_and_reports_the_weakest_fit(monkeypatch):
+    seen = {}
+
+    async def fake_compare_aligned(**kwargs):
+        seen.update(kwargs)
+        return {"concordance": {"patches": 4}, "discordant_patches": [], "patches_on_piece_fits": 4}
+
+    monkeypatch.setattr(agent, "compare_aligned", fake_compare_aligned)
+    compare = _compare_context().model_copy(update={"pieces": [
+        agent.ComparePiece(box=[0, 0, 500, 800], transform=[1, 0, 5, 0, 1, 0], quality=0.9),
+        agent.ComparePiece(box=[500, 0, 1000, 800], transform=[1, 0, -5, 0, 1, 0], quality=0.55),
+    ]})
+    run_context = agent.AgentRunContext(
+        user_sub="user-a", session_id="session-a",
+        context=make_context().model_copy(update={"compare": compare}),
+    )
+
+    result = await agent._compare_aligned_slides(run_context, region="slide")
+
+    assert seen["region"] is None
+    assert seen["pieces"] == [((0, 0, 500, 800), [1, 0, 5, 0, 1, 0]), ((500, 0, 1000, 800), [1, 0, -5, 0, 1, 0])]
+    assert result["alignment"] == {"kind": "block", "quality": 0.55, "pieces": 2}
+    assert "overlap is low" in result["warning"]

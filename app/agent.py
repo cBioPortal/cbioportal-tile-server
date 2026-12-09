@@ -168,6 +168,19 @@ class CompareSlide(BaseModel):
     tile_size: int = Field(ge=64, le=4096)
 
 
+class ComparePiece(BaseModel):
+    """One tissue piece of a precomputed alignment, with its own fit."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # The piece's box on the left slide, level-0 px: x0, y0, x1, y1.
+    box: list[float] = Field(min_length=4, max_length=4)
+    # Left level-0 pixels -> right level-0 pixels: [a, b, tx, c, d, ty].
+    transform: list[float] = Field(min_length=6, max_length=6)
+    # Tissue overlap (Dice) of the piece's fit.
+    quality: float = Field(ge=0, le=1)
+
+
 class CompareContext(BaseModel):
     """Side by side: the two slides and the alignment the views follow."""
 
@@ -182,14 +195,18 @@ class CompareContext(BaseModel):
     alignment_quality: float | None = Field(default=None, ge=0, le=1)
     # The left view's box in left level-0 pixels: x0, y0, x1, y1.
     view_left: list[float] | None = Field(default=None, min_length=4, max_length=4)
+    # A precomputed alignment's tissue pieces; patches follow the piece they lie in.
+    pieces: list[ComparePiece] = Field(default_factory=list, max_length=64)
 
 
-# Fields of the context that only the server uses (tile access).
+# Fields of the context that only the server uses (tile access, and the
+# per-piece fits the comparison tool reads).
 _PRIVATE_CONTEXT_FIELDS = {
     "viewport": {"image_data_url"},
     "compare": {
         "left": {"serving_key", "sealed_source"},
         "right": {"serving_key", "sealed_source"},
+        "pieces": True,
     },
 }
 
@@ -2217,15 +2234,26 @@ async def _compare_aligned_slides(
         right=source(compare.right),
         transform=compare.transform,
         region=None if whole else tuple(compare.view_left),  # type: ignore[arg-type]
+        pieces=[(tuple(p.box), p.transform) for p in compare.pieces],  # type: ignore[misc]
         top_k=limit,
     )
-    result["alignment"] = {"kind": compare.alignment, "quality": compare.alignment_quality}
+    # With per-piece fits, the weakest piece fit used sets the quality.
+    quality = (
+        min(p.quality for p in compare.pieces)
+        if compare.pieces and result.get("patches_on_piece_fits")
+        else compare.alignment_quality
+    )
+    result["alignment"] = {
+        "kind": compare.alignment,
+        "quality": quality,
+        **({"pieces": len(compare.pieces)} if compare.pieces else {}),
+    }
     if compare.alignment in {"anchor", "relative"}:
         result["warning"] = (
             "The slides are not aligned by tissue (anchor or relative position); "
             "matched patches may not show the same tissue"
         )
-    elif compare.alignment_quality is not None and compare.alignment_quality < 0.6:
+    elif quality is not None and quality < 0.6:
         result["warning"] = "The alignment's tissue overlap is low; treat patch matches with caution"
     patches = result.pop("discordant_patches", [])
     if patches:

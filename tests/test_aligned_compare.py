@@ -74,3 +74,34 @@ def test_compare_does_not_score_he():
     ))
     assert "note" in out["right"] and "note" in out["concordance"]
     assert out["discordant_patches"] == []
+
+
+def test_compare_follows_each_tissue_piece():
+    left, right = _slide("WSI-0000-0000-0000-000a", "ER"), _slide("WSI-0000-0000-0000-000b", "PR")
+    # The two halves swapped places on the right slide: ER-positive tissue on
+    # the left slide's left half is the right half of the right slide.
+    colours = {
+        "key-" + left.slide_id: lambda z, x, y: BROWN if x < 2 * 2 ** (z - 2) else BLUE,
+        "key-" + right.slide_id: lambda z, x, y: BLUE if x < 2 * 2 ** (z - 2) else BROWN,
+    }
+
+    def run(pieces):
+        return asyncio.run(compare_aligned(
+            base_url="http://tile", study_id="s", left=left, right=right,
+            transform=[1, 0, 0, 0, 1, 0], region=None, pieces=pieces,
+            transport=_transport(colours),
+        ))
+
+    whole = run(None)["concordance"]
+    assert whole["left_only_percent"] > 0 and whole["right_only_percent"] > 0
+    assert "patches_on_piece_fits" not in run(None)
+
+    out = run([
+        ((0.0, 0.0, 2048.0, 2048.0), [1, 0, 2048, 0, 1, 0]),
+        ((2048.0, 0.0, 4096.0, 2048.0), [1, 0, -2048, 0, 1, 0]),
+    ])
+    c = out["concordance"]
+    assert c["left_only_percent"] == 0 and c["right_only_percent"] == 0
+    assert c["both_positive_percent"] > 0 and c["both_negative_percent"] > 0
+    assert out["patches_on_piece_fits"] == c["patches"]
+

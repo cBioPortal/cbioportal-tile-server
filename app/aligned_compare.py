@@ -45,6 +45,9 @@ PATCH_POSITIVE_FRACTION = 0.05
 TISSUE_MAP_UM_PER_PX = 32.0
 # Tile requests in flight at once (the tile service rate-limits per client).
 MAX_CONCURRENT_TILES = 8
+# A patch this close to a tissue piece's box (left level-0 px) follows its fit,
+# as the viewer does.
+PIECE_PAD_PX = 2000.0
 
 # Ruifrok & Johnston H-DAB stain vectors (rows: hematoxylin, DAB, residual).
 _HDAB = np.array(
@@ -161,6 +164,7 @@ async def compare_aligned(
     right: SlideSource,
     transform: list[float],
     region: tuple[float, float, float, float] | None,
+    pieces: list[tuple[tuple[float, float, float, float], list[float]]] | None = None,
     top_k: int = 5,
     timeout: float = 60.0,
     transport: httpx.AsyncBaseTransport | None = None,
@@ -168,11 +172,23 @@ async def compare_aligned(
     """Patch-level DAB positivity on both slides and their concordance.
 
     `region` is the left slide's area (level-0 x0, y0, x1, y1); None is the
-    whole slide. Returns per-slide summaries, concordance and the most
-    discordant patches (rectangles normalized 0..1000 to the left slide).
+    whole slide. `pieces` are a precomputed alignment's tissue pieces (box
+    on the left slide, left -> right map): a patch follows the piece it lies
+    in, or the nearest within PIECE_PAD_PX, as pieces move independently on
+    the glass; other patches follow `transform`. Returns per-slide
+    summaries, concordance and the most discordant patches (rectangles
+    normalized 0..1000 to the left slide).
     """
-    a, b, tx, c, d, ty = (float(v) for v in transform)
-    angle = math.degrees(math.atan2(c, a))
+    fits = [(box, [float(v) for v in t]) for box, t in (pieces or [])]
+
+    def fit_at(x: float, y: float) -> tuple[list[float], int | None]:
+        best, best_d = None, PIECE_PAD_PX
+        for i, ((x0, y0, x1, y1), _) in enumerate(fits):
+            dist = math.hypot(max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1))
+            if dist <= best_d:
+                best, best_d = i, dist
+        return ([float(v) for v in transform], None) if best is None else (fits[best][1], best)
+
     limit = asyncio.Semaphore(MAX_CONCURRENT_TILES)
     um_per_px = VIEW_UM_PER_PX if region else SLIDE_UM_PER_PX
     async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
@@ -216,6 +232,8 @@ async def compare_aligned(
             lm = stain_metrics(lp)
             if lm is None:
                 return None
+            (a, b, tx, c, d, ty), piece = fit_at(cx, cy)
+            angle = math.degrees(math.atan2(c, a))
             rx, ry = a * cx + b * cy + tx, c * cx + d * cy + ty
             if not (0 <= rx < right.width and 0 <= ry < right.height):
                 return None
@@ -227,7 +245,7 @@ async def compare_aligned(
             rm = stain_metrics(rp)
             if rm is None:
                 return None
-            return {"left_centre": (cx, cy), "right_centre": (rx, ry), "left": lm, "right": rm}
+            return {"left_centre": (cx, cy), "right_centre": (rx, ry), "piece": piece, "left": lm, "right": rm}
 
         results = [r for r in await asyncio.gather(*(one(cx, cy) for cx, cy in centres)) if r]
 
@@ -295,5 +313,6 @@ async def compare_aligned(
         "concordance": concordance,
         "discordant_patches": discordant,
         "patches_sampled": len(centres),
+        **({"patches_on_piece_fits": sum(r["piece"] is not None for r in results)} if fits else {}),
         "region": "view" if region else "whole slide",
     }
