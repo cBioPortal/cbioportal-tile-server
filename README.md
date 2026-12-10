@@ -117,6 +117,7 @@ requests `/thumbnails` and tiles; it has no object-store upload credentials.
 | GET | `/metrics` | Internal Prometheus/OpenMetrics scrape endpoint |
 | GET | `/tiles/zxy/{z}/{x}/{y}?studyId=&key=&enc=` | JPEG tile of the sealed source |
 | GET | `/thumbnails?studyId=&key=&enc=&width=&height=` | Thumbnail resize of the sealed thumbnail |
+| GET | `/alignments/patient/{patient_id}.json?studyId=` | The patient's precomputed slide alignments (`WSI_ALIGNMENTS_URI`) |
 
 The same routes are available under `/wsi`. Every pixel request names its
 slide with query parameters, each given at most once. Names are matched
@@ -147,15 +148,26 @@ before any read; a source outside it returns `404` (`source slide not found`)
 and is logged without its URL. Requests that supply a source themselves
 (`?source=` or `X-WSI-Source`) are rejected with `400`.
 
+`/alignments/patient/{patient_id}.json` returns the file the offline export
+wrote to `<WSI_ALIGNMENTS_URI>/patient/<patient_id>.json` (slides named only
+by slide key). `studyId` follows the same rule and ingress authorization as
+the pixel routes; `patient_id` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`
+(else `400`). A missing file, or an unset `WSI_ALIGNMENTS_URI`, is `404`, which
+the viewer treats as "no alignments"; an unreadable file, one that is not a
+JSON object with a `groups` list, or one whose `patient_id` differs is `502`.
+Responses are `private, max-age=300`, vary on `Cookie`, and carry an `ETag`
+(`If-None-Match` gives `304`). Each worker caches files for 5 minutes and
+misses for 1 minute (at most 2000 patients).
+
 | Status | Returned by | Meaning |
 |--------|-------------|---------|
 | `401`, `403` | Ingress only | No session, or the user cannot read `studyId` |
 | `400` | Service | Missing, malformed, or repeated parameter; client-supplied source |
-| `404` | Service | `enc` does not open under `key`; sealed source outside the URI policy; source or thumbnail object missing; tile outside the slide |
+| `404` | Service | No alignment file for the patient; `enc` does not open under `key`; sealed source outside the URI policy; source or thumbnail object missing; tile outside the slide |
 | `422` | Service | Overview tile needs preprocessing (`overview_requires_preprocessing`) |
 | `429` | Service | Cache-miss rate limit (`Retry-After`) |
 | `500` | Service | Unexpected slide read failure |
-| `502` | Service | Stored thumbnail unreadable, over `THUMBNAIL_MAX_DECODE_PIXELS`, or unavailable |
+| `502` | Service | Stored thumbnail unreadable, over `THUMBNAIL_MAX_DECODE_PIXELS`, or unavailable; alignment file unreadable or invalid |
 | `503` | Service | Busy, source temporarily unavailable, or seal key not configured (`Retry-After`) |
 
 The server reads serving contracts `wsi-serving-v6` and `wsi-serving-v7` (v7
@@ -256,6 +268,9 @@ spec:
           - path: /wsi/thumbnails
             pathType: Exact
             backend: {service: {name: cbioportal-tile-server, port: {number: 8080}}}
+          - path: /wsi/alignments/
+            pathType: Prefix
+            backend: {service: {name: cbioportal-tile-server, port: {number: 8080}}}
 ---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -326,7 +341,7 @@ server {
 
     # Tiles and thumbnails: forwarded only when the portal says the session
     # may read the study the request names.
-    location ~ ^/wsi/(tiles|thumbnails)(/.*)?$ {
+    location ~ ^/wsi/(tiles|thumbnails|alignments)(/.*)?$ {
         if ($wsi_study = "!") {
             return 400;
         }
@@ -378,7 +393,7 @@ retrieval. The pixel application (`app.main`) serves none of its routes.
 
 | Application | Command | Routes |
 |-------------|---------|--------|
-| Pixels | `gunicorn -c python:app.gunicorn_conf app.main:app` (the image's default `CMD`) | `/tiles`, `/thumbnails`, `/health`, `/ready`, `/metrics` |
+| Pixels | `gunicorn -c python:app.gunicorn_conf app.main:app` (the image's default `CMD`) | `/tiles`, `/thumbnails`, `/alignments`, `/health`, `/ready`, `/metrics` |
 | Companion | `gunicorn -c python:app.gunicorn_conf app.companion:app` | `/annotations`, `/agent`, `/research/v1`, `/health`, `/ready` |
 
 Both serve the same routes under `/wsi` as well. Run them as separate
@@ -635,6 +650,7 @@ Redis cache:
 | `WSI_ALLOWED_SOURCE_SCHEMES` | `s3` | Comma-separated schemes accepted in source URLs |
 | `WSI_ALLOWED_SOURCE_PREFIXES` | empty | Comma-separated approved source URI prefixes; required for publication |
 | `WSI_ALLOWED_THUMBNAIL_PREFIXES` | empty | Comma-separated approved thumbnail URI prefixes; required for publication |
+| `WSI_ALIGNMENTS_URI` | empty | Root of the per-patient alignment files (`s3://bucket/prefix`, a local path, or `file://path`), read as `<uri>/patient/<patient_id>.json`. S3 reads use the pooled object-store client (`AWS_*`, `THUMBNAIL_S3_*`). Empty: `/alignments` answers `404` |
 | `REDIS_URL` | `redis://redis:6379` | Optional tile/thumbnail cache |
 | `THUMBNAIL_FETCH_CONCURRENCY` | `8` | Per-worker concurrent thumbnail object fetches |
 | `THUMBNAIL_FETCH_MAX_ATTEMPTS` | `2` | Total object-store read attempts per thumbnail request |
@@ -710,7 +726,7 @@ is unavailable, the service falls back to local single-flight and the image
 operation semaphore, and records the outage in metrics.
 
 The `/metrics` endpoint is intended for internal monitoring and is not a WSI
-pixel endpoint. Production ingress should expose only the tile,
+pixel endpoint. Production ingress should expose only the tile, alignment,
 thumbnail, health, and readiness paths; scrape `/metrics` through the internal
 Kubernetes service. Important metrics include image-operation queue time,
 thumbnail fetch/resize latency and fetch-slot queue time, slide-open latency,

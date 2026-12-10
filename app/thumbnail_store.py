@@ -114,6 +114,11 @@ def _runtime_s3() -> Any:
     return _runtime_s3_client
 
 
+def runtime_s3_client() -> Any:
+    """The worker's pooled object-store client, shared by small-object reads."""
+    return _runtime_s3()
+
+
 def read_thumbnail_bytes(record: ThumbnailRecord) -> bytes:
     if record.uri.startswith("s3://"):
         bucket, key = _s3_location(record.uri)
