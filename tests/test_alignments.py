@@ -191,6 +191,11 @@ class TestS3Alignments:
         assert (await _get(_url())).status_code == 404
         assert s3.get_object.call_count == 1
 
+    async def test_missing_bucket_is_502(self, s3):
+        s3.get_object.side_effect = _client_error("NoSuchBucket", 404)
+
+        assert (await _get(_url())).status_code == 502
+
     async def test_access_denied_is_502_and_not_cached(self, s3, caplog):
         s3.get_object.side_effect = _client_error("AccessDenied", 403)
 

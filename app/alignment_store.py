@@ -33,7 +33,7 @@ CACHE_TTL_SECONDS = 300.0
 NOT_FOUND_TTL_SECONDS = 60.0
 CACHE_MAX_ENTRIES = 2000
 
-_S3_NOT_FOUND_CODES = {"NoSuchKey", "NotFound", "404", "NoSuchBucket"}
+_S3_NOT_FOUND_CODES = {"NoSuchKey", "NotFound", "404"}
 
 
 class AlignmentNotFound(Exception):
@@ -73,7 +73,9 @@ def _read_s3(location: str) -> bytes:
     except ClientError as exc:
         code = str(exc.response.get("Error", {}).get("Code", ""))
         status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-        if code in _S3_NOT_FOUND_CODES or status == 404:
+        # A missing bucket is a misconfigured WSI_ALIGNMENTS_URI, not a patient
+        # without alignments: let it surface as an error.
+        if code != "NoSuchBucket" and (code in _S3_NOT_FOUND_CODES or status == 404):
             raise AlignmentNotFound() from None
         raise
     if int(response.get("ContentLength") or 0) > MAX_ALIGNMENT_BYTES:

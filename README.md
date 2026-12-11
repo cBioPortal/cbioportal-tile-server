@@ -150,9 +150,13 @@ and is logged without its URL. Requests that supply a source themselves
 
 `/alignments/patient/{patient_id}.json` returns the file the offline export
 wrote to `<WSI_ALIGNMENTS_URI>/patient/<patient_id>.json` (slides named only
-by slide key). `studyId` follows the same rule and ingress authorization as
-the pixel routes; `patient_id` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`
-(else `400`). A missing file, or an unset `WSI_ALIGNMENTS_URI`, is `404`, which
+by slide key). `studyId` follows the same rule as the pixel routes;
+`patient_id` must match `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$` (else `400`). The
+file is its own payload (no sealed source is needed to use it), so the ingress
+must authorize the patient as well as the study: ask the portal for
+`/api/studies/{studyId}/patients/{patient_id}`, which answers `404` for a
+patient outside the study and refuses a session without access to it (see the
+examples below). A missing file, or an unset `WSI_ALIGNMENTS_URI`, is `404`, which
 the viewer treats as "no alignments"; an unreadable file, one that is not a
 JSON object with a `groups` list, or one whose `patient_id` differs is `502`.
 Responses are `private, max-age=300`, vary on `Cookie`, and carry an `ETag`
@@ -235,6 +239,10 @@ data:
         "~[?&]studyId=(?<study>(?!\.+(&|$))[A-Za-z0-9_.-]{1,128})(&|$)" $study;
         default "!";
     }
+    map $request_uri $wsi_patient {
+        "~^/wsi/alignments/patient/(?<patient>[A-Za-z0-9][A-Za-z0-9_-]{0,63})\.json(\?|$)" $patient;
+        default "!";
+    }
   # X-Forwarded-For is set to $remote_addr, never appended to.
   compute-full-forwarded-for: "false"
   # "true" only when a trusted L7 load balancer sits in front of the
@@ -268,7 +276,24 @@ spec:
           - path: /wsi/thumbnails
             pathType: Exact
             backend: {service: {name: cbioportal-tile-server, port: {number: 8080}}}
-          - path: /wsi/alignments/
+---
+# Alignments: the same, but authorized for the patient within the study.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: wsi-alignments
+  annotations:
+    nginx.ingress.kubernetes.io/auth-url: "http://cbioportal.<namespace>.svc.cluster.local:8080/api/studies/$wsi_study/patients/$wsi_patient"
+    nginx.ingress.kubernetes.io/auth-method: GET
+    nginx.ingress.kubernetes.io/auth-cache-key: "$cookie_SESSION$http_authorization$wsi_study$wsi_patient"
+    nginx.ingress.kubernetes.io/auth-cache-duration: "200 30s"
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: cbioportal.example.org
+      http:
+        paths:
+          - path: /wsi/alignments/patient/
             pathType: Prefix
             backend: {service: {name: cbioportal-tile-server, port: {number: 8080}}}
 ---
@@ -320,6 +345,10 @@ map $request_uri $wsi_study {
     "~[?&]studyId=(?<study>(?!\.+(&|$))[A-Za-z0-9_.-]{1,128})(&|$)" $study;
     default "!";
 }
+map $request_uri $wsi_patient {
+    "~^/wsi/alignments/patient/(?<patient>[A-Za-z0-9][A-Za-z0-9_-]{0,63})\.json(\?|$)" $patient;
+    default "!";
+}
 
 # Log the path only: the query string carries enc.
 map $request_uri $wsi_log_path {
@@ -341,7 +370,7 @@ server {
 
     # Tiles and thumbnails: forwarded only when the portal says the session
     # may read the study the request names.
-    location ~ ^/wsi/(tiles|thumbnails|alignments)(/.*)?$ {
+    location ~ ^/wsi/(tiles|thumbnails)(/.*)?$ {
         if ($wsi_study = "!") {
             return 400;
         }
@@ -354,6 +383,34 @@ server {
         # The tile server needs no portal session.
         proxy_set_header Cookie "";
         proxy_read_timeout 120s;
+    }
+
+    # Alignments: forwarded only for a patient of the study the session may read.
+    location ~ ^/wsi/alignments/patient/[^/]+\.json$ {
+        if ($wsi_patient = "!") {
+            return 400;
+        }
+        if ($wsi_study = "!") {
+            return 400;
+        }
+        auth_request /_wsi_patient_access;
+        proxy_pass http://tile_server;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Cookie "";
+    }
+
+    location = /_wsi_patient_access {
+        internal;
+        # 404 for a patient outside the study, which is refused like an unknown study.
+        proxy_pass http://portal/api/studies/$wsi_study/patients/$wsi_patient;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header Host $http_host;
+        proxy_set_header Accept application/json;
+        proxy_intercept_errors on;
+        error_page 404 = @wsi_study_unknown;
     }
 
     location = /_wsi_study_access {
