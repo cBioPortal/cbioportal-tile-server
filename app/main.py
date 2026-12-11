@@ -37,6 +37,7 @@ from fsspec.exceptions import BlocksizeMismatchError
 from tifffile import TiffFileError
 
 from . import cache as tile_cache
+from . import alignment_store
 from .auth import (
     SOURCE_SEAL_KEY_BYTES,
     InvalidSealedSource,
@@ -404,6 +405,8 @@ app.add_middleware(
 TILE_CACHE_HEADERS = {"Cache-Control": "private, max-age=3600", "Vary": "Cookie"}
 THUMB_CACHE_HEADERS = {"Cache-Control": "private, max-age=300", "Vary": "Cookie"}
 PHI_CACHE_HEADERS = {"Cache-Control": "private, no-store"}
+ALIGNMENT_CACHE_HEADERS = {"Cache-Control": "private, max-age=300", "Vary": "Cookie"}
+PATIENT_ID_PATTERN = re.compile(alignment_store.PATIENT_ID_PATTERN_SOURCE)
 
 
 async def _in_thread(fn, *args):
@@ -949,3 +952,59 @@ async def thumbnail(request: Request):
         "X-Thumbnail-Reason": str(status.get("reason") or "served"),
     })
     return Response(content=data, media_type="image/jpeg", headers=headers)
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    for candidate in if_none_match.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == etag:
+            return True
+    return False
+
+
+@app.get("/alignments/patient/{patient_id}.json")
+async def patient_alignments(request: Request, patient_id: str):
+    """A patient's precomputed slide alignments, read from WSI_ALIGNMENTS_URI.
+
+    Like the pixel routes, access is authorized at the ingress against
+    `studyId`; the file names slides only by their opaque keys.
+    """
+    study_id = _single_query_value(request, "studyId")
+    if study_id is None or not STUDY_ID_PATTERN.fullmatch(study_id):
+        raise HTTPException(status_code=400, detail="studyId is missing or malformed")
+    if not PATIENT_ID_PATTERN.fullmatch(patient_id):
+        raise HTTPException(status_code=400, detail="patient id is malformed")
+    base_uri = alignment_store.configured_uri()
+    if not base_uri:
+        raise HTTPException(status_code=404, detail="alignments not found")
+    cache_key = (base_uri, patient_id)
+    hit, document = alignment_store.cache.get(cache_key)
+    if not hit:
+        try:
+            document = await _in_thread(alignment_store.read_alignment, base_uri, patient_id)
+        except alignment_store.AlignmentNotFound:
+            document = None
+        except alignment_store.AlignmentUnavailable as exc:
+            logger.error("Patient alignment file rejected; reason=%s", exc)
+            raise HTTPException(status_code=502, detail="alignments unavailable")
+        except Exception as exc:
+            logger.error(
+                "Patient alignment read failed; error_type=%s stack=%s",
+                type(exc).__name__,
+                _traceback_frames(exc),
+            )
+            raise HTTPException(status_code=502, detail="alignments unavailable")
+        alignment_store.cache.put(cache_key, document)
+    if document is None:
+        raise HTTPException(status_code=404, detail="alignments not found")
+    headers = dict(ALIGNMENT_CACHE_HEADERS)
+    headers["ETag"] = document.etag
+    if _etag_matches(request.headers.get("if-none-match"), document.etag):
+        return Response(status_code=304, headers=headers)
+    return Response(content=document.body, media_type="application/json", headers=headers)
