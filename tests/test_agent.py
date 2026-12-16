@@ -42,7 +42,17 @@ def make_context() -> agent.AgentContext:
 
 
 
-@pytest.mark.parametrize("image_id", ["470775", "slide-a", "S12-34567"])
+@pytest.mark.parametrize("slide_key", [SLIDE_A, "WSI-0123-4567-89ab-cdef"])
+def test_agent_accepts_both_slide_key_forms(slide_key):
+    context = make_context().model_dump()
+    assert agent.AgentContext(**{**context, "slide_id": slide_key}).slide_id == slide_key
+    embedding = agent.EmbeddingContext(provider="quiltnet", scope="study", slide_ids=[SLIDE_A, slide_key])
+    assert embedding.slide_ids == [SLIDE_A, slide_key]
+    commit = agent.CommitAnnotationsRequest(source_fingerprint="source-v2", slide_id=slide_key)
+    assert commit.slide_id == slide_key
+
+
+@pytest.mark.parametrize("image_id", ["470775", "slide-a", "S12-34567", "WSI-0123-4567-89ab", "WSI-0123-4567-89AB-CDEF"])
 def test_agent_accepts_only_opaque_slide_keys(image_id):
     context = make_context().model_dump()
     with pytest.raises(ValidationError):
