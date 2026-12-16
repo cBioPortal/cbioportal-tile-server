@@ -314,11 +314,20 @@ async def test_a_rejected_annotation_is_kept_but_not_listed():
     audit = await annotations.list_annotations(SLIDE_KEY, user("loader"), include_rejected=True)
     assert [item.id for item in audit] == [created.id]
 
-    # A later review may restore it, and its creator may still delete it.
-    restored = await annotations.review_annotation(
-        created.id, annotations.AnnotationReview(decision="accept", version=2), user("second")
+    # Another reviewer cannot overturn the rejection; once its reviewer resets
+    # it, a new review may accept it, and its creator may still delete it.
+    with pytest.raises(HTTPException) as overturned:
+        await annotations.review_annotation(
+            created.id, annotations.AnnotationReview(decision="accept", version=2), user("second")
+        )
+    assert overturned.value.status_code == 403
+    await annotations.review_annotation(
+        created.id, annotations.AnnotationReview(decision="reset", version=2), user("reviewer")
     )
-    assert restored.version == 3
+    restored = await annotations.review_annotation(
+        created.id, annotations.AnnotationReview(decision="accept", version=3), user("second")
+    )
+    assert restored.version == 4
     assert [item.id for item in await annotations.list_annotations(SLIDE_KEY, user("x"))] == [created.id]
     await annotations.delete_annotation(created.id, user("loader"))
 
@@ -489,13 +498,15 @@ async def test_a_stored_machine_annotation_stays_editable_by_its_creator():
     )
     stored = reviewed.body.provenance
 
-    # Same source, a new label and forged review fields: saved, review kept.
+    # Same source, shape and label, a new layer and forged review fields:
+    # saved, and the review keeps its stored values.
     updated = await annotations.update_annotation(
         row["id"],
         AnnotationUpdate(
             body=AnnotationBody(
-                label="Tumor bed",
-                layer_name="Model",
+                label="Tumor",
+                type="Polygon",
+                layer_name="Model output",
                 provenance={
                     "source": "precomputed",
                     "model": "luad-patterns",
@@ -507,21 +518,81 @@ async def test_a_stored_machine_annotation_stays_editable_by_its_creator():
         ),
         creator,
     )
-    assert updated.body.label == "Tumor bed"
+    assert updated.body.layer_name == "Model output"
     assert updated.body.provenance["review_status"] == "accepted"
     assert updated.body.provenance["reviewed_by"] == "reviewer"
     assert updated.body.provenance["reviewed_at"] == stored["reviewed_at"]
 
-    # Another machine source is refused.
-    with pytest.raises(HTTPException) as error:
-        await annotations.update_annotation(
-            row["id"],
-            AnnotationUpdate(
-                body=AnnotationBody(label="Tumor", provenance={"source": "agent"}), version=3
+    # A new label changes what the review vouched for: the review is cleared,
+    # the machine source kept, and it can be reviewed again.
+    relabelled = await annotations.update_annotation(
+        row["id"],
+        AnnotationUpdate(
+            body=AnnotationBody(
+                label="Tumor bed", type="Polygon", layer_name="Model output",
+                provenance={"source": "precomputed", "model": "luad-patterns"},
             ),
-            creator,
+            version=3,
+        ),
+        creator,
+    )
+    assert relabelled.body.label == "Tumor bed"
+    assert relabelled.body.provenance == {"source": "precomputed", "model": "luad-patterns"}
+    again = await annotations.review_annotation(
+        row["id"], annotations.AnnotationReview(decision="reject", version=4), user("second")
+    )
+    assert again.body.provenance["reviewed_by"] == "second"
+
+    # Another machine source, or a human one, is refused.
+    for source in ("agent", "human"):
+        with pytest.raises(HTTPException) as error:
+            await annotations.update_annotation(
+                row["id"],
+                AnnotationUpdate(
+                    body=AnnotationBody(label="Tumor bed", type="Polygon", provenance={"source": source}),
+                    version=5,
+                ),
+                creator,
+            )
+        assert error.value.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_an_edit_cannot_drop_a_machine_source_or_bring_back_a_rejection():
+    """A body without provenance keeps the stored one, and one without a source
+    gets the stored source back, so a rejected annotation stays rejected."""
+    row = await annotations._create_sqlite(machine_input("agent"), "alice")
+    await annotations.review_annotation(
+        row["id"], annotations.AnnotationReview(decision="reject", version=1), user("bob")
+    )
+    assert await annotations.list_annotations(SLIDE_KEY, user("carol")) == []
+
+    kept = await annotations.update_annotation(
+        row["id"],
+        AnnotationUpdate(body=AnnotationBody(label="Tumor", type="Polygon", color="#ff0000"), version=2),
+        user("alice"),
+    )
+    assert kept.body.color == "#ff0000"
+    assert kept.body.provenance["source"] == "agent"
+    assert kept.body.provenance["review_status"] == "rejected"
+    assert kept.body.provenance["reviewed_by"] == "bob"
+
+    sourceless = await annotations.update_annotation(
+        row["id"],
+        AnnotationUpdate(
+            body=AnnotationBody(label="Tumor", type="Polygon", provenance={"note": "checked"}), version=3
+        ),
+        user("alice"),
+    )
+    assert sourceless.body.provenance["source"] == "agent"
+    assert sourceless.body.provenance["review_status"] == "rejected"
+    assert await annotations.list_annotations(SLIDE_KEY, user("carol")) == []
+    # It is still a machine-made annotation under review: only bob may reset.
+    with pytest.raises(HTTPException) as error:
+        await annotations.review_annotation(
+            row["id"], annotations.AnnotationReview(decision="reset", version=4), user("alice")
         )
-    assert error.value.status_code == 422
+    assert error.value.status_code == 403
 
 
 @pytest.mark.asyncio

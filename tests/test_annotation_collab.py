@@ -229,13 +229,26 @@ async def test_batch_update_applies_the_provenance_rules(monkeypatch):
             {
                 "id": machine.id,
                 "version": 2,
-                "body": {"label": "B", "provenance": {"source": "model", "review_status": "rejected"}},
+                "body": {
+                    "label": machine.body.label,
+                    "type": machine.body.type,
+                    "layer_name": "B",
+                    "provenance": {"source": "model", "review_status": "rejected"},
+                },
             }
         ),
         user("loader"),
     )
     assert updated[0].body.provenance["review_status"] == "accepted"
     assert updated[0].body.provenance["reviewed_at"] == reviewed.body.provenance["reviewed_at"]
+    # Changing its label in a batch clears the review, as a single PUT does.
+    relabelled = await annotations.update_annotation_batch(
+        update_items(
+            {"id": machine.id, "version": 3, "body": {"label": "C", "provenance": {"source": "model"}}}
+        ),
+        user("loader"),
+    )
+    assert "review_status" not in relabelled[0].body.provenance
 
 
 async def test_a_storage_failure_mid_batch_saves_nothing(monkeypatch):
@@ -672,10 +685,17 @@ async def test_an_annotation_holds_a_bounded_number_of_comments(monkeypatch):
         await annotation_comments.create_comment(row.id, CommentIn(body=f"c{i}"), user("owner"))
         for i in range(3)
     ]
-    # Deleted comments still count, so delete-and-repost cannot grow a thread.
+    # An author's deleted comments still count toward that author's own cap,
+    # so delete-and-repost cannot grow a thread...
     await annotation_comments.delete_comment(row.id, made[0].id, user("owner"))
+    with pytest.raises(HTTPException) as mine:
+        await annotation_comments.create_comment(row.id, CommentIn(body="again"), user("owner"))
+    assert mine.value.status_code == 422
+    assert "You may post at most 3 comments" in mine.value.detail
+    # ...but not toward the thread's cap, so they cannot fill it for others.
+    await annotation_comments.create_comment(row.id, CommentIn(body="reply"), user("reader"))
     with pytest.raises(HTTPException) as full:
-        await annotation_comments.create_comment(row.id, CommentIn(body="more"), user("reader"))
+        await annotation_comments.create_comment(row.id, CommentIn(body="more"), user("third"))
     assert full.value.status_code == 422
     assert "at most 3 comments" in full.value.detail
     # The cap is per annotation.
@@ -734,6 +754,18 @@ async def test_a_slide_holds_a_bounded_number_of_notes(monkeypatch):
     # Per slide and study.
     assert await slide_notes.create_slide_note(note_input("other", slide_id=OTHER_SLIDE), user("owner"))
     assert await slide_notes.create_slide_note(note_input("s2", study_id="study-2"), user("owner", study_id="study-2"))
+
+
+async def test_one_user_cannot_fill_a_slide_with_notes(monkeypatch):
+    monkeypatch.setattr(slide_notes, "NOTES_PER_USER_MAX", 2)
+    for i in range(2):
+        await slide_notes.create_slide_note(note_input(f"p{i}", visible_to=[]), user("owner"))
+    with pytest.raises(HTTPException) as mine:
+        await slide_notes.create_slide_note(note_input("p2"), user("owner"))
+    assert mine.value.status_code == 422
+    assert "at most 2 notes" in mine.value.detail
+    # Others may still add notes to the slide.
+    assert await slide_notes.create_slide_note(note_input("q"), user("second"))
 
 
 async def test_concurrent_notes_stop_at_the_cap(monkeypatch):

@@ -460,18 +460,18 @@ request's user; it calls no companion route over HTTP.
 | PUT | `/annotations/{id}?studyId=` | Update (creator only; `version` is an optimistic lock; `409` when the row changed since it was read, `404` when it was deleted); a sent `target` must pass the [selector rules](#selector-rules) |
 | POST | `/annotations/batch?studyId=` | Create 1–100 annotations in one transaction (all or none), returned in request order; every item's study must be `studyId` |
 | POST | `/annotations/{id}/review?studyId=` | `{"decision": "accept"\|"reject"\|"reset", "version"}` on a machine-made annotation: accept or reject by any user who can see it, reset by its reviewer only (see [Reviewing](#reviewing-machine-made-annotations)) |
-| DELETE | `/annotations/{id}?studyId=` | Soft-delete (creator only); the comment thread is kept for a restore; `404` when it is missing or already deleted (see [Deleting and restoring](#deleting-and-restoring)) |
+| DELETE | `/annotations/{id}?studyId=[&version=]` | Soft-delete (creator only); the comment thread is kept for a restore; `404` when it is missing or already deleted; with `version`, `409` when the annotation changed since (see [Deleting and restoring](#deleting-and-restoring)) |
 | POST | `/annotations/{id}/restore?studyId=` | `{"version"}`: bring a deleted annotation back under its id (creator only), `version` bumped; `404` unless it is deleted, `409` when `version` is not the deleted row's |
 | POST | `/annotations/batch-update?studyId=` | `{"items": [{"id", "version", "body"?, "target"?, "visible_to"?}]}`: 1–100 updates under the PUT rules, all or none (see [Batches](#batch-update-delete-review-and-restore)) |
 | POST | `/annotations/batch-delete?studyId=` | `{"items": [{"id", "version"}]}`: 1–100 soft deletes (creator only), all or none |
 | POST | `/annotations/batch-review?studyId=` | `{"items": [{"id", "version", "decision"}]}`: 1–100 reviews (`accept`, `reject` or `reset`) under the review rules, all or none |
 | POST | `/annotations/batch-restore?studyId=` | `{"items": [{"id", "version"}]}`: 1–100 restores of deleted annotations (creator only), all or none |
 | GET | `/annotations/{id}/comments?studyId=[&offset=0][&limit=100]` | A page of the annotation's comment thread, oldest first, for anyone who can see the live annotation: `{"annotation_id", "comments", "total", "offset", "limit", "has_more", "next_offset"}`; `limit` 1–500 (default 100), `offset` 0–1000000 (see [Comment threads](#comment-threads)) |
-| POST | `/annotations/{id}/comments?studyId=` | Add `{"body"}` to the thread; `422` once the annotation holds 1000 comments (deleted ones included) |
+| POST | `/annotations/{id}/comments?studyId=` | Add `{"body"}` to the thread; `422` once the annotation holds 1000 live comments, or the author has posted 1000 on it (deleted ones included) |
 | PUT | `/annotations/{id}/comments/{cid}?studyId=` | Edit `{"body"}` (author only) |
 | DELETE | `/annotations/{id}/comments/{cid}?studyId=` | Delete (author only; kept, flagged deleted) |
 | GET | `/slide-notes?studyId=&slide_id=[&offset=0][&limit=100]` | A page of the slide's notes the user may see, with a tag summary over all of them: `{"slide_id", "notes", "tags", "total", "offset", "limit", "has_more", "next_offset"}`; `limit` 1–500 (default 100), `offset` 0–1000000 (see [Slide notes and tags](#slide-notes-and-tags)) |
-| POST | `/slide-notes?studyId=` | Create `{"slide_id", "study_id", "text"?, "tags"?, "visible_to"?}`; the body's `study_id` must be `studyId`; `422` once the slide holds 1000 notes in the study (from all users) |
+| POST | `/slide-notes?studyId=` | Create `{"slide_id", "study_id", "text"?, "tags"?, "visible_to"?}`; the body's `study_id` must be `studyId`; `422` once the slide holds 5000 notes in the study, or the user keeps 200 of them |
 | PUT | `/slide-notes/{id}?studyId=` | Update `{"version", "text"?, "tags"?, "visible_to"?}` (creator only; `version` is an optimistic lock) |
 | DELETE | `/slide-notes/{id}?studyId=[&version=]` | Delete (creator only; `409` when a given `version` is stale) |
 | GET | `/agent/health` | Assistant status (reads no identity) |
@@ -505,23 +505,24 @@ its own user can list. The creator can change it later with `PUT` (or
 
 An annotation is machine-made when its `body.provenance.source` is `agent`,
 `assistant`, `ai`, `model` or `precomputed` (any letter case). Any user who
-can see it in its study may review it, not only its creator:
+can see an unreviewed one in its study may review it, not only its creator:
 
 - `accept` sets `provenance.review_status: "accepted"`;
 - `reject` sets `provenance.review_status: "rejected"`. The row is kept as
   an audit record of the model's output and the reviewer's decision; the
-  list leaves it out unless `include_rejected=true`, and a later review can
-  accept it again;
+  list leaves it out unless `include_rejected=true`;
 - both record `reviewed_by` (the proxy's user) and `reviewed_at` (UTC), keep
   every other field, and bump `version`. `version` must match the stored
   one (`409` otherwise).
+- A decision never replaces another: `accept` or `reject` on an annotation
+  that is already accepted or rejected answers `403`. To change a decision,
+  its reviewer resets it first; then anyone may review it again.
 - `reset` undoes the current review: it removes `review_status`,
   `reviewed_by` and `reviewed_at` from the provenance (the annotation is
   unreviewed again, and a rejected one is listed again without
   `include_rejected`), keeps every other field and bumps `version`.
   **Only the reviewer** (the stored `reviewed_by`) may reset; anyone else,
-  the annotation's creator included, gets `403`. Once another user reviews
-  it, only that user may reset it. A review stored without `reviewed_by`
+  the annotation's creator included, gets `403`. A review stored without `reviewed_by`
   (written by a trusted writer) cannot be reset over this route. An
   annotation with no review answers `422`. The version check runs first,
   so a stale reset answers `409`.
@@ -545,12 +546,19 @@ not set it to a machine source:
 - `POST /annotations` and `POST /annotations/batch` answer `422` when an
   item's `provenance.source` is a machine source, or its provenance carries
   `review_status`, `reviewed_by` or `reviewed_at`, unless the user is listed
-  in `ANNOTATION_TRUSTED_WRITERS`. A batch with one such item saves none.
+  in `ANNOTATION_TRUSTED_WRITERS`. A batch with one such item saves none, and
+  the `422` names the item (`loc` `["body", "annotations", i]`).
 - `PUT /annotations/{id}` answers `422` when the new body names a machine
   source the stored row does not have (making a human annotation
-  machine-made, or changing one machine source to another). The creator may
-  still edit a machine-made annotation that keeps its source. The review
-  fields always keep their stored values; only the review route sets them.
+  machine-made, or changing one machine source to another). A machine-made
+  annotation keeps its source: a body without `provenance` keeps the stored
+  provenance, and one without `source` gets the stored source back, so an
+  edit can neither relabel model output as human-made nor bring back a
+  rejected annotation. The creator may still edit it. The review fields keep
+  their stored values (only the review route sets them), except that
+  changing a reviewed annotation's shape, label or type clears its review,
+  since the review vouched for what the reviewer saw; it is then unreviewed
+  and can be reviewed again.
 - The assistant writes its annotations in-process when a proposal is
   committed (`/agent/actions/{id}/commit-annotations`), not through these
   routes, so it needs no entry and stores `source: "agent"` as the
@@ -647,9 +655,10 @@ note (`body.comment`, which only its creator edits):
 A comment is `{"id", "annotation_id", "study_id", "author", "body",
 "created_at", "updated_at"}`; `author` is `X-Auth-Request-User`.
 
-An annotation holds at most 1000 comments, deleted ones included (so
-deleting and reposting cannot grow a thread without bound); the next `POST`
-answers `422`. The list is paged: `offset` (default `0`, at most
+An annotation holds at most 1000 live comments, and each author may post at
+most 1000 on it, deleted ones included (so deleting and reposting cannot grow
+a thread without bound, and no one can fill someone else's thread); the next
+`POST` answers `422`. The list is paged: `offset` (default `0`, at most
 `1000000`) and `limit` (default `100`, `1`–`500`; `422` outside those)
 pick a slice of the live comments, oldest first:
 
@@ -688,7 +697,7 @@ comment thread). A deleted annotation:
   and its id answers `404` to `PUT`, `/review`, `DELETE`, every batch but
   `batch-restore`, and every comment route;
 - still holds its id, so no new annotation can take it, and its comments
-  still count toward the thread's 1000-comment cap;
+  still count toward their authors' per-annotation comment caps;
 - does not affect slide notes or other annotations' `comment_count`.
 
 Its creator brings it back, under the same id and with its thread, with
@@ -718,7 +727,7 @@ version 3) were removed outright and cannot be restored.
 
 #### Slide notes and tags
 
-A slide note belongs to a slide (`slide_id`, the opaque 12-hex slide key)
+A slide note belongs to a slide (`slide_id`, the opaque slide key)
 in a study, not to a shape. It carries `text` (up to 4000 characters), up
 to 20 `tags`, or both, never neither (`422`).
 
@@ -733,8 +742,9 @@ to 20 `tags`, or both, never neither (`422`).
 - **Writes**: only the creator may update or delete a note. `PUT` needs
   the current `version` and bumps it; `DELETE` checks `version` when it is
   given. Fields left out of a `PUT` keep their stored values.
-- **Cap**: a slide holds at most 1000 notes in a study, from all users;
-  the next `POST` answers `422`.
+- **Cap**: a slide holds at most 5000 notes in a study, from all users,
+  and each user may keep at most 200 of them (so no one user can fill a
+  slide for everyone); the next `POST` answers `422`.
 
 `GET /slide-notes` takes `offset` (default `0`, at most `1000000`) and
 `limit` (default `100`, `1`–`500`; `422` outside those) over the notes the
@@ -777,8 +787,23 @@ added `annotation_comments` and `slide_notes`, version 3 added the nullable
 advisory lock and applies only the steps above the recorded version; every
 step only creates tables, nullable columns without a default and indexes,
 so stored annotations are kept as they are (version 3 rewrites no row, and
-every existing row stays live). On SQLite, each start creates any missing
-table, column and index.
+every existing row stays live). A schema change waits at most 10 s for a
+table lock (an open transaction on the table), then fails the start, which
+the restart retries. On SQLite, each start creates any missing table, column
+and index.
+
+**Schema changes are forward-only.** Code older than the database's recorded
+version misreads newer data: before version 3, soft-deleted annotations look
+live and can be edited, and a delete removes the row and orphans its
+comments. So:
+
+- a start against a database at a newer version than the code fails
+  (`SchemaTooNew`); roll forward instead of back;
+- deploy a version that raises the schema by replacing every companion at
+  once (scale to zero, then up), not as a rolling update, so no old process
+  serves requests after the migration. Code from before this guard does not
+  check, so the first rollout to version 3 especially must not overlap old
+  pods.
 
 ### Companion configuration
 

@@ -82,7 +82,7 @@ from typing import Annotated, Any, Literal
 import aiosqlite
 import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import AfterValidator, BaseModel, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from . import annotation_sql
 from .annotation_selectors import check_selector
@@ -240,15 +240,27 @@ def _guard_updated_provenance(
 ) -> "AnnotationBody":
     """The body to store for an update by ``user``.
 
-    An untrusted caller may not make an annotation machine-made or change
-    its machine source (422); the review fields keep their stored values.
+    For an untrusted caller, a missing ``provenance`` leaves the stored one
+    unchanged; a machine-made annotation keeps its machine source (an
+    omitted source is put back, a different one is refused with 422), so
+    an edit can neither relabel AI output as human-made nor bring back a
+    rejected annotation; an annotation cannot be made machine-made (422);
+    and the review fields keep their stored values.
     """
-    if is_trusted_writer(user) or body.provenance is None:
+    if is_trusted_writer(user):
         return body
     stored = _provenance(existing_body)
-    provenance = dict(body.provenance)
+    provenance = dict(stored if body.provenance is None else body.provenance)
+    stored_source = _machine_source(stored)
     new_source = _machine_source(provenance)
-    if new_source is not None and new_source != _machine_source(stored):
+    if stored_source is not None:
+        if "source" in provenance and new_source != stored_source:
+            raise HTTPException(
+                status_code=422,
+                detail="Only a trusted writer may change a machine-made annotation's source",
+            )
+        provenance["source"] = stored["source"]
+    elif new_source is not None:
         raise HTTPException(
             status_code=422,
             detail="Only a trusted writer may mark an annotation machine-made",
@@ -258,6 +270,26 @@ def _guard_updated_provenance(
         if name in stored:
             provenance[name] = stored[name]
     return body.model_copy(update={"provenance": provenance})
+
+
+def _without_review(body_json: str) -> str:
+    """``body_json`` with its review fields removed."""
+    body = json.loads(body_json)
+    body["provenance"] = {
+        name: value
+        for name, value in _provenance(body).items()
+        if name not in REVIEW_FIELDS
+    }
+    return AnnotationBody(**body).model_dump_json()
+
+
+def _reviewed_content_changed(existing: dict, new_body: str, new_target: str) -> bool:
+    """Whether an update changes what a review vouched for: the shape, the
+    label or the type."""
+    old, new = json.loads(existing["body"]), json.loads(new_body)
+    if any(old.get(name) != new.get(name) for name in ("label", "type")):
+        return True
+    return json.loads(existing["target"]) != json.loads(new_target)
 
 
 def is_rejected(body: Any) -> bool:
@@ -341,13 +373,19 @@ class AnnotationRestore(BaseModel):
 
 
 class AnnotationBatchItem(BaseModel):
+    """A batch item that takes its slide and study from the batch."""
+
+    # An item naming its own (invalid) slide_id must not fall back to the
+    # batch's slide: AnnotationIn refuses it, and so does this model.
+    model_config = ConfigDict(extra="forbid")
+
     body: AnnotationBody
     target: CheckedTarget
     visible_to: list[str] | None = None
 
 
 class AnnotationBatchIn(BaseModel):
-    slide_id: str | None = None
+    slide_id: str | None = Field(default=None, pattern=SLIDE_KEY_REGEX)
     study_id: str | None = None
     annotations: list[AnnotationIn | AnnotationBatchItem] = Field(
         min_length=1, max_length=100
@@ -523,13 +561,26 @@ async def purge_deleted_annotations(retention_days: int | None = None) -> int:
                 cutoff = "timezone('utc', now()) - make_interval(days => $1)"
             else:
                 cutoff = "datetime('now', '-' || $1 || ' days')"
-            expired = f"SELECT a.id FROM annotations a WHERE a.deleted_at IS NOT NULL AND a.deleted_at < {cutoff}"
-            await tx.execute(
-                f"DELETE FROM annotation_comments WHERE annotation_id IN ({expired})", days
+            # Lock the expired annotations before deleting anything, so a
+            # restore that commits meanwhile cannot lose its comment thread:
+            # the restore waits, then finds the annotation gone (404).
+            lock = " FOR UPDATE" if tx.kind == "postgres" else ""
+            rows = await tx.fetch(
+                "SELECT a.id FROM annotations a WHERE a.deleted_at IS NOT NULL"
+                f" AND a.deleted_at < {cutoff}{lock}",
+                days,
             )
-            purged = await tx.execute(
-                f"DELETE FROM annotations WHERE id IN ({expired})", days
-            )
+            ids = [row["id"] for row in rows]
+            purged = 0
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                marks = ", ".join(f"${n}" for n in range(1, len(chunk) + 1))
+                await tx.execute(
+                    f"DELETE FROM annotation_comments WHERE annotation_id IN ({marks})", *chunk
+                )
+                purged += await tx.execute(
+                    f"DELETE FROM annotations WHERE id IN ({marks})", *chunk
+                )
     except Exception:
         logger.exception("Deleted annotation purge failed")
         return 0
@@ -761,8 +812,9 @@ async def _update_postgres(
         return row["to_char"] if row else None
 
 
-async def _delete_sqlite(annotation_id: str) -> int:
-    """Soft-delete the live annotation; returns the annotations deleted.
+async def _delete_sqlite(annotation_id: str, version: int | None = None) -> int:
+    """Soft-delete the live annotation (at ``version``, when given); returns
+    the annotations deleted.
 
     The row keeps its version and its comment thread (see the module notes).
     """
@@ -770,21 +822,24 @@ async def _delete_sqlite(annotation_id: str) -> int:
         await _apply_sqlite_pragmas(db)
         cursor = await db.execute(
             "UPDATE annotations SET deleted_at = datetime('now')"
-            " WHERE id = ? AND deleted_at IS NULL",
-            (annotation_id,),
+            " WHERE id = ? AND deleted_at IS NULL AND (? IS NULL OR version = ?)",
+            (annotation_id, version, version),
         )
         deleted = cursor.rowcount
         await db.commit()
     return deleted
 
 
-async def _delete_postgres(annotation_id: str) -> int:
-    """Soft-delete the live annotation; returns the annotations deleted."""
+async def _delete_postgres(annotation_id: str, version: int | None = None) -> int:
+    """Soft-delete the live annotation (at ``version``, when given); returns
+    the annotations deleted."""
     async with connection(_get_db_url()) as conn:
         status = await conn.execute(
             "UPDATE annotations SET deleted_at = timezone('utc', now())"
-            " WHERE id = $1 AND deleted_at IS NULL",
+            " WHERE id = $1 AND deleted_at IS NULL"
+            " AND ($2::integer IS NULL OR version = $2::integer)",
             annotation_id,
+            version,
         )
     return int(status.rsplit(" ", 1)[-1])
 
@@ -861,8 +916,21 @@ async def create_annotation_batch(
         raise HTTPException(status_code=422, detail="A batch must contain one study")
     study_id = next(iter(study_ids))
     require_same_study(user, study_id, "the batch's study")
-    for annotation in normalized:
-        _require_untrusted_provenance_allowed(annotation.body, user)
+    for index, annotation in enumerate(normalized):
+        try:
+            _require_untrusted_provenance_allowed(annotation.body, user)
+        except HTTPException as exc:
+            # FastAPI's validation shape, at the item (as the viewer reads it).
+            raise HTTPException(
+                status_code=422,
+                detail=[
+                    {
+                        "loc": ["body", "annotations", index],
+                        "msg": str(exc.detail),
+                        "type": "value_error",
+                    }
+                ],
+            ) from None
     if _storage_kind() == "postgres":
         rows = await _create_batch_postgres(normalized, user["sub"])
     else:
@@ -945,7 +1013,27 @@ def _updated_fields(
         )
     else:
         new_visible = existing["visible_to"]
+    # A review vouches for what the reviewer saw: changing the shape, label
+    # or type of a reviewed annotation clears it, so it is reviewed again.
+    if (
+        not is_trusted_writer(user)
+        and any(name in _provenance(json.loads(new_body)) for name in REVIEW_FIELDS)
+        and _reviewed_content_changed(existing, new_body, new_target)
+    ):
+        new_body = _without_review(new_body)
     return new_body, new_target, new_visible
+
+
+def _authorize_decision(existing: dict) -> None:
+    """403 when ``existing`` already has a review: a decision replaces none,
+    so a review is changed only by its reviewer resetting it first."""
+    provenance = _provenance(existing["body"])
+    if provenance.get("review_status") in (REVIEW_ACCEPTED, REVIEW_REJECTED):
+        raise HTTPException(
+            status_code=403,
+            detail="Only an unreviewed annotation can be accepted or rejected; "
+            "its reviewer must reset the review first",
+        )
 
 
 def _authorize_reset(existing: dict, user: dict) -> None:
@@ -1057,7 +1145,8 @@ async def review_annotation(
     """Accept, reject or reset the review of a machine-made annotation.
 
     Any user who can see the annotation in the authorized study may accept
-    or reject it; only the reviewer may reset a review.  The creator-only
+    or reject it while it is unreviewed; only the reviewer may reset a
+    review, after which it may be reviewed again.  The creator-only
     rule still applies to PUT and DELETE.  Only the provenance's review
     fields change.  A rejected annotation is kept and left out of the list
     (see ``list_annotations``) until it is accepted or reset.
@@ -1069,6 +1158,8 @@ async def review_annotation(
     _check_version(existing, data.version)
     if data.decision == REVIEW_RESET:
         _authorize_reset(existing, user)
+    else:
+        _authorize_decision(existing)
     new_body = _reviewed_body(existing, data.decision, user)
     return await _write_version(
         existing, new_body, existing["target"], existing["visible_to"]
@@ -1079,21 +1170,30 @@ async def review_annotation(
 async def delete_annotation(
     annotation_id: str,
     user: dict = Depends(require_user),
+    version: Annotated[
+        int | None, Query(ge=1, description="Delete only this version (409 if it changed)")
+    ] = None,
 ) -> None:
     """Soft-delete an annotation (creator only); its comment thread is kept.
 
-    The creator may restore it (``POST /annotations/{id}/restore``) until the
-    retention purge removes it.
+    With ``?version=``, a stale delete (the annotation was edited or
+    reviewed since) answers 409, as the batch delete does.  The creator may
+    restore it (``POST /annotations/{id}/restore``) until the retention
+    purge removes it.
     """
     existing = await _get_existing(annotation_id)
     if not existing:
         raise HTTPException(status_code=404, detail="Annotation not found")
     _authorize_change(existing, user, "delete")
+    if version is not None:
+        _check_version(existing, version)
 
     delete = _delete_postgres if _storage_kind() == "postgres" else _delete_sqlite
-    if await delete(annotation_id) == 0:
-        # Deleted by another request since it was read.
-        raise HTTPException(status_code=404, detail="Annotation not found")
+    if await delete(annotation_id, version) == 0:
+        # Deleted (or, with a version, changed) by another request since it was read.
+        if version is None:
+            raise HTTPException(status_code=404, detail="Annotation not found")
+        await _raise_lost_write(annotation_id)
 
 
 @router.post("/{annotation_id}/restore", response_model=AnnotationOut)
@@ -1317,6 +1417,8 @@ async def _apply_batch(
                 elif kind == "review":
                     if item.decision == REVIEW_RESET:
                         _authorize_reset(existing, user)
+                    else:
+                        _authorize_decision(existing)
                     fields = (
                         _reviewed_body(existing, item.decision, user),
                         existing["target"],

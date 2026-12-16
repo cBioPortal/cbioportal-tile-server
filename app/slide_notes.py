@@ -6,7 +6,7 @@ Routes (each with ``?studyId=<study>``):
   PUT    /slide-notes/{id}        update (creator only; ``version`` is an optimistic lock)
   DELETE /slide-notes/{id}        delete (creator only; optional ``version``)
 
-``slide_id`` is the opaque 12-hex slide key, as for annotations.  The body's
+``slide_id`` is the opaque slide key, as for annotations.  The body's
 study and the stored row's study must be the study the proxy authorized.
 
 Visibility follows annotations: the creator always sees a note;
@@ -26,8 +26,9 @@ Paging: the list takes ``offset`` (default 0) and ``limit`` (default
 oldest first, and answers ``{slide_id, notes, tags, total, offset, limit,
 has_more, next_offset}``; ``total`` counts the visible notes and
 ``next_offset`` is the offset of the next page (null on the last).  A slide
-holds at most ``NOTES_PER_SLIDE_MAX`` notes in a study, from all users; a
-note past that is refused with 422.
+holds at most ``NOTES_PER_SLIDE_MAX`` notes in a study, from all users, and
+each user may keep at most ``NOTES_PER_USER_MAX`` of them, so no one user can
+fill a slide for everyone; a note past either is refused with 422.
 """
 
 from __future__ import annotations
@@ -52,7 +53,8 @@ NOTE_MAX_TAGS = 20
 TAG_MAX_CHARS = 40
 TAG_PATTERN = re.compile(r"^[^\W_][\w .:/+#-]*$")
 # Notes one slide may hold in a study, from all users.
-NOTES_PER_SLIDE_MAX = 1000
+NOTES_PER_SLIDE_MAX = 5000
+NOTES_PER_USER_MAX = 200
 # Notes per page of the list: by default, and at most.
 NOTE_PAGE_DEFAULT = 100
 NOTE_PAGE_MAX = 500
@@ -201,8 +203,9 @@ async def _own_note(tx: Transaction, note_id: str, user: dict, verb: str) -> dic
     return row
 
 
-async def _require_room(tx: Transaction, slide_id: str, study_id: str) -> None:
-    """422 once the slide holds ``NOTES_PER_SLIDE_MAX`` notes in the study.
+async def _require_room(tx: Transaction, slide_id: str, study_id: str, user: str) -> None:
+    """422 once the slide holds ``NOTES_PER_SLIDE_MAX`` notes in the study,
+    or ``user`` holds ``NOTES_PER_USER_MAX`` of them.
 
     On Postgres a transaction-scoped advisory lock on the slide and study
     makes concurrent creates count one at a time; a SQLite write
@@ -214,10 +217,17 @@ async def _require_room(tx: Transaction, slide_id: str, study_id: str) -> None:
             f"slide_notes\x1f{study_id}\x1f{slide_id}",
         )
     stored = await tx.fetchrow(
-        "SELECT COUNT(*) AS n FROM slide_notes WHERE slide_id = $1 AND study_id = $2",
+        "SELECT COUNT(*) AS n, SUM(CASE WHEN created_by = $3 THEN 1 ELSE 0 END) AS mine"
+        " FROM slide_notes WHERE slide_id = $1 AND study_id = $2",
         slide_id,
         study_id,
+        user,
     )
+    if int(stored["mine"] or 0) >= NOTES_PER_USER_MAX:
+        raise HTTPException(
+            status_code=422,
+            detail=f"You may keep at most {NOTES_PER_USER_MAX} notes on a slide",
+        )
     if int(stored["n"]) >= NOTES_PER_SLIDE_MAX:
         raise HTTPException(
             status_code=422,
@@ -282,7 +292,7 @@ async def create_slide_note(
     require_same_study(user, data.study_id, "the note's study")
     note_id = str(uuid.uuid4())
     async with annotation_store.storage_transaction(write=True) as tx:
-        await _require_room(tx, data.slide_id, data.study_id)
+        await _require_room(tx, data.slide_id, data.study_id, user["sub"])
         await tx.execute(
             "INSERT INTO slide_notes"
             " (id, slide_id, study_id, text, tags, created_by, visible_to, version,"

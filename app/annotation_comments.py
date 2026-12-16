@@ -25,8 +25,10 @@ Paging: the list takes ``offset`` (default 0) and ``limit`` (default
 ``{annotation_id, comments, total, offset, limit, has_more, next_offset}``;
 ``total`` counts the thread's live comments and ``next_offset`` is the
 offset of the next page (null on the last).  An annotation holds at most
-``COMMENTS_PER_ANNOTATION_MAX`` comments, deleted ones included; a comment
-past that is refused with 422.
+``COMMENTS_PER_ANNOTATION_MAX`` live comments, and each author may post at
+most that many on it, deleted ones included (so deleting and posting again
+cannot grow a thread without bound, nor fill someone else's); a comment past
+either is refused with 422.
 """
 
 from __future__ import annotations
@@ -184,14 +186,26 @@ async def create_comment(
     async with annotation_store.storage_transaction(write=True) as tx:
         annotation = await _visible_annotation(tx, annotation_id, user, lock=True)
         stored = await tx.fetchrow(
-            "SELECT COUNT(*) AS n FROM annotation_comments WHERE annotation_id = $1",
+            "SELECT COUNT(*) FILTER (WHERE NOT deleted) AS live,"
+            " COUNT(*) FILTER (WHERE author = $2) AS mine"
+            " FROM annotation_comments WHERE annotation_id = $1"
+            if tx.kind == "postgres"
+            else "SELECT SUM(CASE WHEN deleted THEN 0 ELSE 1 END) AS live,"
+            " SUM(CASE WHEN author = $2 THEN 1 ELSE 0 END) AS mine"
+            " FROM annotation_comments WHERE annotation_id = $1",
             annotation_id,
+            user["sub"],
         )
-        if int(stored["n"]) >= COMMENTS_PER_ANNOTATION_MAX:
+        if int(stored["live"] or 0) >= COMMENTS_PER_ANNOTATION_MAX:
             raise HTTPException(
                 status_code=422,
-                detail=f"An annotation holds at most {COMMENTS_PER_ANNOTATION_MAX}"
-                " comments (deleted ones included)",
+                detail=f"An annotation holds at most {COMMENTS_PER_ANNOTATION_MAX} comments",
+            )
+        if int(stored["mine"] or 0) >= COMMENTS_PER_ANNOTATION_MAX:
+            raise HTTPException(
+                status_code=422,
+                detail=f"You may post at most {COMMENTS_PER_ANNOTATION_MAX} comments"
+                " on an annotation (deleted ones included)",
             )
         await tx.execute(
             "INSERT INTO annotation_comments"
