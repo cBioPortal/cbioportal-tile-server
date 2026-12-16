@@ -332,9 +332,22 @@ class TestAnnotationRoutes:
         assert accepted.json()["created_by"] == "loader@example.org"
         assert accepted.json()["body"]["provenance"]["reviewed_by"] == "bob@example.org"
 
-        rejected = client.post(
+        # A decision does not replace another: bob resets his review first.
+        overturned = client.post(
             f"/annotations/{row['id']}/review?studyId=study-a",
             json={"decision": "reject", "version": 2},
+            headers=bob,
+        )
+        assert overturned.status_code == 403
+        reset = client.post(
+            f"/annotations/{row['id']}/review?studyId=study-a",
+            json={"decision": "reset", "version": 2},
+            headers=bob,
+        )
+        assert reset.status_code == 200
+        rejected = client.post(
+            f"/annotations/{row['id']}/review?studyId=study-a",
+            json={"decision": "reject", "version": 3},
             headers=bob,
         )
         assert rejected.status_code == 200
@@ -350,10 +363,71 @@ class TestAnnotationRoutes:
         assert [item["id"] for item in audit.json()] == [row["id"]]
         # Review does not let bob edit or delete it.
         assert (
-            client.put(f"/annotations/{row['id']}?studyId=study-a", json={"version": 3}, headers=bob).status_code
+            client.put(f"/annotations/{row['id']}?studyId=study-a", json={"version": 4}, headers=bob).status_code
             == 403
         )
         assert client.delete(f"/annotations/{row['id']}?studyId=study-a", headers=bob).status_code == 403
+
+    def test_batch_scope_and_items_are_validated(self, client):
+        item = {k: v for k, v in annotation_body().items() if k not in ("slide_id", "study_id")}
+        # An invalid batch slide key is a 422, not a server error.
+        bad_scope = client.post(
+            "/annotations/batch?studyId=study-a",
+            json={"slide_id": "not-a-key", "study_id": "study-a", "annotations": [item]},
+            headers=headers(),
+        )
+        assert bad_scope.status_code == 422
+        # An item naming its own invalid slide key is refused, not saved under the batch's.
+        stray = {**item, "slide_id": "IMG-123"}
+        refused = client.post(
+            "/annotations/batch?studyId=study-a",
+            json={"slide_id": SLIDE_KEY, "study_id": "study-a", "annotations": [item, stray]},
+            headers=headers(),
+        )
+        assert refused.status_code == 422
+        listed = client.get(
+            "/annotations", params={"studyId": "study-a", "slide_id": SLIDE_KEY}, headers=headers()
+        )
+        assert listed.json() == []
+        # A machine-made item from an untrusted user is refused, naming the item.
+        machine = annotation_body()
+        machine["body"]["provenance"] = {"source": "model"}
+        named = client.post(
+            "/annotations/batch?studyId=study-a",
+            json={"annotations": [annotation_body(), machine]},
+            headers=headers(),
+        )
+        assert named.status_code == 422
+        assert named.json()["detail"][0]["loc"] == ["body", "annotations", 1]
+
+    def test_a_single_delete_with_a_stale_version_is_409(self, client):
+        row = client.post("/annotations?studyId=study-a", json=annotation_body(), headers=headers()).json()
+        client.put(
+            f"/annotations/{row['id']}?studyId=study-a",
+            json={"body": {"label": "Stroma", "comment": "", "type": "Polygon"}, "version": 1},
+            headers=headers(),
+        )
+        url = f"/annotations/{row['id']}?studyId=study-a"
+        assert client.delete(f"{url}&version=1", headers=headers()).status_code == 409
+        assert client.delete(f"{url}&version=2", headers=headers()).status_code == 204
+        assert client.delete(url, headers=headers()).status_code == 404
+
+    def test_a_batch_review_does_not_replace_a_review(self, client):
+        row = self._machine_row(client)
+        accepted = client.post(
+            f"/annotations/{row['id']}/review?studyId=study-a",
+            json={"decision": "accept", "version": 1},
+            headers=headers(user="bob@example.org"),
+        )
+        assert accepted.status_code == 200
+        refused = client.post(
+            "/annotations/batch-review?studyId=study-a",
+            json={"items": [{"id": row["id"], "version": 2, "decision": "reject"}]},
+            headers=headers(user="carol@example.org"),
+        )
+        assert refused.status_code == 403
+        assert refused.json()["detail"]["index"] == 0
+        assert "reset the review first" in refused.json()["detail"]["msg"]
 
     def test_review_is_refused_for_human_rows_other_studies_and_stale_versions(self, client):
         human = client.post("/annotations?studyId=study-a", json=annotation_body(), headers=headers()).json()

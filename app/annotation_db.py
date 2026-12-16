@@ -34,6 +34,12 @@ SCHEMA_LOCK_KEY = 0x6362_7769_6D69_6772  # b"cbwimigr"
 # 2 = annotation_comments and slide_notes; 3 = annotations.deleted_at
 # (soft delete).
 ANNOTATIONS_SCHEMA_VERSION = 3
+# How long a schema change waits for a table lock before the start fails.
+SCHEMA_LOCK_TIMEOUT = "10s"
+
+
+class SchemaTooNew(RuntimeError):
+    """The database was migrated by newer code than this process runs."""
 
 _pool: asyncpg.Pool | None = None
 _pool_dsn = ""
@@ -118,6 +124,10 @@ async def _schema_lock(conn: asyncpg.Connection) -> AsyncIterator[None]:
     """
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", SCHEMA_LOCK_KEY)
+        # A schema change waits this long for a table lock (an open transaction
+        # on the table), then fails the start instead of queueing every query
+        # behind it; the process exits and its restart retries.
+        await conn.execute(f"SET LOCAL lock_timeout = '{SCHEMA_LOCK_TIMEOUT}'")
         yield
 
 
@@ -177,6 +187,14 @@ async def _migrate_annotations(conn: asyncpg.Connection) -> None:
     """
     await _ensure_migration_table(conn)
     current = await _component_version(conn, "annotations")
+    if current > ANNOTATIONS_SCHEMA_VERSION:
+        # Older code would misread newer data (v3 soft-deleted rows look live
+        # to v2 code), so a rollback below the database's version is refused.
+        raise SchemaTooNew(
+            f"The annotation database is at schema version {current}, newer than "
+            f"this code's {ANNOTATIONS_SCHEMA_VERSION}; deploy the newer code "
+            "(schema changes are forward-only)"
+        )
     if current < 1:
         await _annotations_v1(conn)
         await _mark_migration(conn, "annotations", 1)

@@ -68,8 +68,9 @@ async def test_annotation_migration_skips_completed_version():
     await migrate(connection)
 
     assert _lock_taken_first(connection)
-    assert len(connection.statements) == 2
-    assert "annotation_schema_migrations" in connection.statements[1]
+    assert len(connection.statements) == 3
+    assert "lock_timeout" in connection.statements[1]
+    assert "annotation_schema_migrations" in connection.statements[2]
 
 
 @pytest.mark.asyncio
@@ -146,3 +147,13 @@ async def test_agent_migration_holds_schema_lock():
     assert _lock_taken_first(connection)
     assert sum("pg_advisory_xact_lock" in item for item in connection.statements) == 1
     assert any("CREATE TABLE IF NOT EXISTS agent_actions" in item for item in connection.statements)
+
+
+@pytest.mark.asyncio
+async def test_a_database_newer_than_the_code_refuses_to_start():
+    from app.annotation_db import SchemaTooNew
+
+    connection = FakeConnection(version=ANNOTATIONS_SCHEMA_VERSION + 1)
+    with pytest.raises(SchemaTooNew, match="forward-only"):
+        await migrate(connection)
+    assert not _created(connection, "annotation_comments")

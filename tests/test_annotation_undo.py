@@ -127,10 +127,15 @@ async def test_only_the_reviewer_may_reset():
     # Neither another reader nor the annotation's creator.
     assert await status_of(review(row.id, "reset", 2, reviewer="other")) == 403
     assert await status_of(review(row.id, "reset", 2, reviewer="loader")) == 403
-    # After a new review, its reviewer may reset it, and the earlier one may not.
-    await review(row.id, "accept", 2, reviewer="other")
-    assert await status_of(review(row.id, "reset", 3)) == 403
-    assert (await review(row.id, "reset", 3, reviewer="other")).version == 4
+    # A decision never replaces another: no one may accept or reject it again
+    # (its own reviewer included) until the reviewer resets it.
+    assert await status_of(review(row.id, "reject", 2, reviewer="other")) == 403
+    assert await status_of(review(row.id, "accept", 2)) == 403
+    await review(row.id, "reset", 2)
+    # Then anyone may review it, and only that new reviewer may reset it.
+    await review(row.id, "reject", 3, reviewer="other")
+    assert await status_of(review(row.id, "reset", 4)) == 403
+    assert (await review(row.id, "reset", 4, reviewer="other")).version == 5
 
 
 async def test_an_unreviewed_annotation_has_nothing_to_reset():
